@@ -710,12 +710,30 @@ def scrape_hotel_set() -> Optional[str]:
 # 4) STAGE RESTAURANT NTC (menucka.sk)
 # ===========================================================================
  
+STAGE_URLS = [
+    # Menučka má Stage pod viacerými adresami; pôvodná (posledná) od decembra
+    # 2026 nefunguje spoľahlivo, preto skúšame postupne všetky.
+    "https://menucka.sk/stage",
+    "https://menucka.sk/denne-menu/bratislava/restauracia-stage",
+    "https://menucka.sk/denne-menu/bratislava/restauracia-stage-ntc-n-e-w-catering",
+]
+
+
 def scrape_stage_ntc() -> Optional[str]:
+    """Stage Restaurant NTC – skúsi postupne všetky adresy na menucka.sk."""
+    for url in STAGE_URLS:
+        menu = _scrape_stage_url(url)
+        if menu:
+            return menu
+    log.warning("Stage NTC – menu sa nenašlo na žiadnej adrese")
+    return None
+
+
+def _scrape_stage_url(url: str) -> Optional[str]:
     """
     Stage Restaurant NTC – menu scrapujeme z menucka.sk.
     Stránka obsahuje týždňové menu rozdelené po dňoch.
     """
-    url = "https://menucka.sk/denne-menu/bratislava/restauracia-stage-ntc-n-e-w-catering"
     log.info("Scrapujem Stage NTC: %s", url)
  
     headers = {
@@ -727,11 +745,14 @@ def scrape_stage_ntc() -> Optional[str]:
  
     try:
         resp = requests.get(url, timeout=15, headers=headers)
+        log.info("Stage NTC – HTTP %s, finálna URL: %s", resp.status_code, resp.url)
         resp.raise_for_status()
     except requests.RequestException as e:
         log.error("Stage NTC – chyba pri sťahovaní: %s", e)
         return None
- 
+
+    if "charset" not in resp.headers.get("Content-Type", "").lower():
+        resp.encoding = "utf-8"
     soup = BeautifulSoup(resp.text, "html.parser")
     page_text = soup.get_text(separator="\n")
     lines = [l.strip() for l in page_text.splitlines() if l.strip()]
@@ -807,7 +828,10 @@ def scrape_stage_ntc() -> Optional[str]:
                 captured.append(line)
  
     if not captured:
-        log.warning("Stage NTC – dnešné menu sa nenašlo")
+        # Do logu dáme riadky s názvami dní, nech vidno, v akom tvare ich stránka má
+        day_lines = [l for l in lines if any(d.lower() in l.lower() for d in all_day_names_full)]
+        log.warning("Stage NTC – dnešné menu sa nenašlo na %s (riadkov: %d, riadky s dňami: %s)",
+                    url, len(lines), day_lines[:8])
         return None
  
     return format_stage_ntc(clean("\n".join(captured)))
@@ -1053,7 +1077,7 @@ def format_slack_message(menus: dict[str, Optional[str]]) -> dict:
         "Tower Events (Cantína)": "https://towerevents.sk/menu/",
         "The Blue Champs": "https://www.thebluechamps.sk/denne-menu/",
         "Hotel Set": "https://www.hotelset.sk/informacie/obedove-menu.html",
-        "Stage (NTC)": "https://restauraciastage.sk/",
+        "Stage (NTC)": "https://menucka.sk/stage",
         "Cloud Restaurant": "https://cloudrestaurant.sk/",
     }
  
