@@ -551,105 +551,157 @@ def scrape_blue_champs() -> Optional[str]:
 # 3) HOTEL SET (PDF)
 # ===========================================================================
  
-def scrape_hotel_set() -> Optional[str]:
+HOTEL_SET_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Accept-Language": "sk,cs;q=0.9,en;q=0.8",
+}
+
+
+def _hotel_set_today_section(full_text: str) -> list[str]:
+    """Z textu týždňového menu (HTML alebo PDF) vytiahne riadky dnešného dňa."""
+    day_names_all = []
+    for name_list in SK_DAYS.values():
+        day_names_all.extend(name_list)
+    today_names = SK_DAYS.get(TODAY_INDEX, [])
+
+    stop_keywords = [
+        "nestíha", "objednáv", "objednať", "tel. kontakt", "tel.kontakt",
+        "šéfkuchár", "pôvod mäsa", "používame pri",
+        "váha prílohy", "objem polievky", "obilniny obsahujúce",
+        "menu box", "www.hotelset", "aktualizované",
+    ]
+
+    capturing = False
+    captured = []
+    for line in full_text.splitlines():
+        line_lower = line.strip().lower()
+        if not line_lower:
+            continue
+
+        if not capturing:
+            if today_matches(line_lower):
+                capturing = True
+            continue
+
+        # Ďalší deň = koniec dnešnej sekcie
+        if any(d in line_lower for d in day_names_all if d not in today_names):
+            break
+        # Riadok s alergénmi ukončuje deň (v HTML aj PDF je posledný)
+        if line_lower.startswith("alerg"):
+            break
+        if any(kw in line_lower for kw in stop_keywords):
+            break
+        captured.append(line.strip())
+    return captured
+
+
+def _hotel_set_from_html() -> Optional[str]:
     """
-    Stránka reštaurácie obsahuje link na PDF s týždňovým menu.
-    Najprv nájdeme URL PDF-ka, stiahneme ho a extrahujeme text.
-    Potom vyfiltrujeme len dnešný deň.
+    OD JESENE 2026 Hotel Set nedáva menu ako PDF, ale ako samostatnú HTML
+    stránku s textom priamo na stránke. Stránka reštaurácie naň odkazuje
+    linkom "Obedové menu tohto týždňa".
     """
-    page_url = "https://www.hotelset.sk/domov/restauracia/"
-    log.info("Scrapujem Hotel Set: %s", page_url)
- 
+    url = "https://www.hotelset.sk/informacie/obedove-menu.html"
+    log.info("Hotel Set – HTML menu: %s", url)
     try:
-        resp = requests.get(page_url, timeout=15)
+        resp = requests.get(url, timeout=15, headers=HOTEL_SET_HEADERS)
+        resp.raise_for_status()
+    except requests.RequestException as e:
+        log.warning("Hotel Set – HTML menu sa nepodarilo stiahnuť: %s", e)
+        return None
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    for tag in soup(["script", "style", "nav", "header", "footer", "noscript"]):
+        tag.decompose()
+
+    title = soup.title.get_text(" ", strip=True) if soup.title else ""
+    log.info("Hotel Set – titulok stránky: %s", title)
+
+    root = soup.find("main") or soup.find("article") or soup.body or soup
+    text = root.get_text(separator="\n")
+    captured = _hotel_set_today_section(text)
+    if not captured:
+        log.warning("Hotel Set – dnešný deň sa na HTML stránke nenašiel")
+        return None
+
+    menu = format_hotel_set("\n".join(captured))
+    # Upozornenie, ak web ešte ukazuje minulý týždeň
+    if title and not _hotel_set_title_is_current(title):
+        menu = f"⚠️ _Na webe je zrejme menu z iného týždňa ({title})._\n{menu}"
+    return menu
+
+
+def _hotel_set_title_is_current(title: str) -> bool:
+    """Zistí, či titulok typu 'Obedové menu 5.10. - 9.10.2026' pokrýva dnešok."""
+    m = re.search(r"(\d{1,2})\.\s*(\d{1,2})\.\s*-\s*(\d{1,2})\.\s*(\d{1,2})\.\s*(\d{4})", title)
+    if not m:
+        return True  # nevieme overiť – neblokujeme
+    d1, m1, d2, m2, y = map(int, m.groups())
+    try:
+        start = date(y if m1 <= m2 else y - 1, m1, d1)
+        end = date(y, m2, d2)
+    except ValueError:
+        return True
+    return start <= date.today() <= end
+
+
+def _hotel_set_from_pdf() -> Optional[str]:
+    """Pôvodný spôsob: link na PDF na stránke reštaurácie (záloha)."""
+    page_url = "https://www.hotelset.sk/domov/restauracia/"
+    try:
+        resp = requests.get(page_url, timeout=15, headers=HOTEL_SET_HEADERS)
         resp.raise_for_status()
     except requests.RequestException as e:
         log.error("Hotel Set – chyba pri sťahovaní stránky: %s", e)
         return None
- 
+
     soup = BeautifulSoup(resp.text, "html.parser")
- 
-    # Hľadáme link na PDF (typicky obsahuje 'Denne-Menu' alebo 'denne-menu' v URL)
     pdf_url = None
     for a_tag in soup.find_all("a", href=True):
         href = a_tag["href"]
         if ".pdf" in href.lower() and "menu" in href.lower():
             pdf_url = href
             break
- 
     if not pdf_url:
         log.warning("Hotel Set – nenašiel sa link na PDF menu")
         return None
- 
+
     log.info("Hotel Set – PDF URL: %s", pdf_url)
- 
     try:
-        pdf_resp = requests.get(pdf_url, timeout=15)
+        pdf_resp = requests.get(pdf_url, timeout=15, headers=HOTEL_SET_HEADERS)
         pdf_resp.raise_for_status()
     except requests.RequestException as e:
         log.error("Hotel Set – chyba pri sťahovaní PDF: %s", e)
         return None
- 
-    # Extrahujeme text z PDF
+
     try:
         from pypdf import PdfReader
     except ImportError:
-        try:
-            from PyPDF2 import PdfReader
-        except ImportError:
-            log.error("Hotel Set – chýba pypdf alebo PyPDF2 knižnica")
-            return None
- 
+        log.error("Hotel Set – chýba pypdf knižnica")
+        return None
+
     reader = PdfReader(BytesIO(pdf_resp.content))
-    full_text = ""
-    for page in reader.pages:
-        full_text += page.extract_text(extraction_mode="layout") + "\n"
- 
+    full_text = "\n".join(
+        (page.extract_text(extraction_mode="layout") or "") for page in reader.pages
+    )
     if not full_text.strip():
         log.warning("Hotel Set – PDF je prázdny alebo nečitateľný")
         return None
- 
-    # Rozdelíme text podľa dní
-    day_names_all = []
-    for name_list in SK_DAYS.values():
-        day_names_all.extend(name_list)
- 
-    # Nájdeme dnešnú sekciu
-    lines = full_text.splitlines()
-    capturing = False
-    captured = []
- 
-    for line in lines:
-        line_lower = line.strip().lower()
- 
-        # Začíname zachytávať, keď nájdeme dnešný deň
-        if today_matches(line_lower) and not capturing:
-            capturing = True
-            continue
- 
-        # Skončíme, keď nájdeme ďalší deň
-        if capturing and any(d in line_lower for d in day_names_all if d not in SK_DAYS.get(TODAY_INDEX, [])):
-            break
- 
-        if capturing and line.strip():
-            # Skončíme pri texte za menu (objednávky, alergény, pôvod, váha)
-            stop_keywords = [
-                "nestíha", "objednáv", "tel. kontakt", "tel.kontakt",
-                "šéfkuchár", "alerg", "pôvod mäsa", "používame pri",
-                "váha prílohy", "objem polievky", "obilniny obsahujúce",
-                "menu box", "www.hotelset",
-            ]
-            if any(kw in line_lower for kw in stop_keywords):
-                break
-            captured.append(line.strip())
- 
+
+    captured = _hotel_set_today_section(full_text)
     if not captured:
         log.warning("Hotel Set – dnešný deň sa nenašiel v PDF")
         return None
- 
     return format_hotel_set("\n".join(captured))
- 
- 
+
+
+def scrape_hotel_set() -> Optional[str]:
+    """Hotel Set: najprv HTML stránka s menu, ak zlyhá, starý PDF spôsob."""
+    log.info("Scrapujem Hotel Set")
+    return _hotel_set_from_html() or _hotel_set_from_pdf()
+
+
 # ===========================================================================
 # 4) STAGE RESTAURANT NTC (menucka.sk)
 # ===========================================================================
@@ -996,7 +1048,7 @@ def format_slack_message(menus: dict[str, Optional[str]]) -> dict:
     restaurant_urls = {
         "Tower Events (Cantína)": "https://towerevents.sk/menu/",
         "The Blue Champs": "https://www.thebluechamps.sk/denne-menu/",
-        "Hotel Set": "https://www.hotelset.sk/domov/restauracia/",
+        "Hotel Set": "https://www.hotelset.sk/informacie/obedove-menu.html",
         "Stage (NTC)": "https://restauraciastage.sk/",
         "Cloud Restaurant": "https://cloudrestaurant.sk/",
     }
