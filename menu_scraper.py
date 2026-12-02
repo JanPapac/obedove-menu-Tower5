@@ -611,6 +611,10 @@ def _hotel_set_from_html() -> Optional[str]:
         log.warning("Hotel Set – HTML menu sa nepodarilo stiahnuť: %s", e)
         return None
 
+    # Web neposiela charset v hlavičke, requests by potom text dekódoval ako
+    # ISO-8859-1 a diakritika by sa rozbila (š → Å¡, € → â¬). Stránka je v UTF-8.
+    if "charset" not in resp.headers.get("Content-Type", "").lower():
+        resp.encoding = "utf-8"
     soup = BeautifulSoup(resp.text, "html.parser")
     for tag in soup(["script", "style", "nav", "header", "footer", "noscript"]):
         tag.decompose()
