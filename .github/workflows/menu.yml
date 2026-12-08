@@ -1,14 +1,17 @@
 name: Obedové menu do Slacku
- 
+# Testovacie behy dostanú iný názov, aby ich poistka nižšie nepočítala ako odoslané menu.
+run-name: ${{ inputs.dry_run && 'Obedové menu (test)' || 'Obedové menu' }}
+
 on:
+  # Hlavný spúšťač je externý cron (cron-job.org) cez workflow_dispatch okolo 9:40.
+  # Plánované behy GitHubu ostávajú ako záloha. GitHub ich neposiela načas
+  # (v decembri meškali až 9 hodín a 3.12. aj 8.12. vypadli úplne), preto
+  # je ich viac a druhý a ďalšie beh sa sám preskočí, ak menu už dnes odišlo.
   schedule:
-    # 1:47 UTC = cca 3:47 (letný čas) / 2:47 (zimný čas) SEČ/SELČ.
-    # Zámerne skoro ráno a na "nekrúhlu" minútu, nie presne na celú
-    # hodinu – GitHub Actions naplánované behy negarantuje na presný
-    # čas a práve behy na celú hodinu (napr. "0 3 * * *") sa pri
-    # vyššom zaťažení oneskorujú najviac. Táto rezerva (cca 6–8 hodín
-    # do 10:30) má vystačiť aj keby sa beh oneskoril podobne ako dnes.
-    - cron: '47 1 * * 1-5'
+    # UTC. V zime = 8:17, 8:43, 9:13 SEČ; v lete o hodinu neskôr.
+    - cron: '17 7 * * 1-5'
+    - cron: '43 7 * * 1-5'
+    - cron: '13 8 * * 1-5'
   workflow_dispatch:
     inputs:
       dry_run:
@@ -17,26 +20,63 @@ on:
         required: false
         type: boolean
         default: false
- 
+
+# Behy idú za sebou, nikdy nie súbežne, aby poistka proti duplicite fungovala.
+concurrency:
+  group: obedove-menu
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+
 jobs:
   send-menu:
     runs-on: ubuntu-latest
     steps:
+      - name: Kontrola, či menu dnes už neodišlo
+        id: guard
+        env:
+          TZ: Europe/Bratislava
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          today=$(TZ=Europe/Bratislava date +%F)
+          sent=$(gh api "repos/${{ github.repository }}/actions/workflows/menu.yml/runs?status=success&per_page=30" \
+            --jq "[.workflow_runs[]
+                   | select(.id != ${{ github.run_id }})
+                   | select(.display_title == \"Obedové menu\")
+                   | select((.run_started_at | fromdateiso8601 | strflocaltime(\"%Y-%m-%d\")) == \"$today\")
+                  ] | length" ) || sent=0
+          if [ "${sent:-0}" -gt 0 ]; then
+            echo "Menu už dnes ($today) odišlo, tento beh končí."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Checkout kódu
+        if: steps.guard.outputs.skip != 'true'
         uses: actions/checkout@v4
- 
+
       - name: Inštalácia Pythonu
+        if: steps.guard.outputs.skip != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
- 
+
       - name: Inštalácia závislostí
+        if: steps.guard.outputs.skip != 'true'
         run: pip install -r requirements.txt
- 
+
       - name: Spustenie scrapera
+        if: steps.guard.outputs.skip != 'true'
         run: python menu_scraper.py
         env:
+          TZ: Europe/Bratislava
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           CALORIENINJAS_API_KEY: ${{ secrets.CALORIENINJAS_API_KEY }}
           DRY_RUN: ${{ inputs.dry_run }}
- 
